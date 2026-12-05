@@ -1,8 +1,9 @@
 // ============================================
-// Stash 综合面板脚本（四合一）
-// 内容：出口信息 + IP 类型 / 网络质量 / 解锁总览 / 到期倒计时
-// 状态用红绿灯 + 大白话，一行一项，扫一眼就懂。
-// 检测请求走 Stash 当前规则（AI 走 AI 组、流媒体走流媒体组）
+// Stash 综合面板脚本（四合一 · v4）
+// 内容：默认出口 + AI 出口（IP 与类型分开测）
+//       / 网络质量 / 解锁总览 / 到期倒计时
+// 注意：AI 出口的测量依赖覆写 v3 里 ipapi.co 走 AI 组的规则，
+//       覆写没更新到 v3 时，AI 出口会和默认出口相同。
 // 建议把面板「超时」设为 30 秒。
 // ============================================
 
@@ -33,8 +34,31 @@ function flag(code) {
     .replace(/./g, (c) => String.fromCodePoint(127397 + c.charCodeAt(0)));
 }
 
-// ---------- 出口信息 ----------
-async function getIPInfo() {
+// ---------- 默认出口（不经过任何专线组，走机场默认路由）----------
+async function getDefaultIP() {
+  const start = Date.now();
+  const { error, data } = await request(
+    "GET",
+    "https://www.cloudflare.com/cdn-cgi/trace"
+  );
+  const ms = Date.now() - start;
+  if (!error && data) {
+    const m = {};
+    data.split("\n").forEach((line) => {
+      const i = line.indexOf("=");
+      if (i > 0) m[line.slice(0, i)] = line.slice(i + 1);
+    });
+    if (m.ip)
+      return {
+        ip: m.ip,
+        line: `🌐 默认出口 ${flag(m.loc)} ${m.loc || ""} · ${m.ip} · ${ms}ms`,
+      };
+  }
+  return { ip: "", line: "🌐 默认出口 获取失败" };
+}
+
+// ---------- AI 出口（ipapi.co 被覆写规则强制走 AI 组）----------
+async function getAIIP() {
   const start = Date.now();
   const { error, data } = await request("GET", "https://ipapi.co/json/");
   const ms = Date.now() - start;
@@ -45,40 +69,31 @@ async function getIPInfo() {
         const place = [j.country_name, j.city].filter(Boolean).join(" · ");
         return {
           ip: j.ip,
-          line: `${flag(j.country_code)} ${place} · ${j.ip} · ${ms}ms`,
+          line: `🤖 AI 出口 ${flag(j.country_code)} ${place} · ${j.ip} · ${ms}ms`,
         };
       }
     } catch (e) {}
   }
-  const r = await request("GET", "https://www.cloudflare.com/cdn-cgi/trace");
-  if (!r.error && r.data) {
-    const m = {};
-    r.data.split("\n").forEach((line) => {
-      const i = line.indexOf("=");
-      if (i > 0) m[line.slice(0, i)] = line.slice(i + 1);
-    });
-    if (m.ip) return { ip: m.ip, line: `${flag(m.loc)} ${m.loc || ""} · ${m.ip}` };
-  }
-  return { ip: "", line: "⚪ 出口信息获取失败" };
+  return { ip: "", line: "🤖 AI 出口 获取失败" };
 }
 
 // ---------- IP 类型（机房 / 住宅 / 移动，仅供参考）----------
 async function getIPType(ip) {
-  if (!ip) return "";
+  if (!ip) return null;
   const { error, data } = await request(
     "GET",
     `http://ip-api.com/json/${ip}?fields=status,proxy,hosting,mobile`
   );
-  if (error || !data) return "";
+  if (error || !data) return null;
   try {
     const j = JSON.parse(data);
-    if (j.status !== "success") return "";
-    if (j.mobile) return "📱 IP 类型：移动网络";
-    if (j.hosting) return "🖥️ IP 类型：机房 IP";
-    if (j.proxy) return "⚠️ IP 类型：被标记为代理";
-    return "🏠 IP 类型：住宅 IP";
+    if (j.status !== "success") return null;
+    if (j.mobile) return "📱 移动网络";
+    if (j.hosting) return "🖥️ 机房 IP";
+    if (j.proxy) return "⚠️ 被标记为代理";
+    return "🏠 住宅 IP";
   } catch (e) {
-    return "";
+    return null;
   }
 }
 
@@ -172,7 +187,6 @@ async function checkNetflix() {
 }
 
 async function checkDisney() {
-  // Disney+ 官方 Web 客户端的设备授权接口：地区不支持会返回 forbidden-location
   const { error, data } = await request("POST", {
     url: "https://global.edge.bamgrid.com/devices",
     headers: {
@@ -239,9 +253,10 @@ function expiryLines() {
 
 // ---------- 主流程 ----------
 async function main() {
-  const ip = await getIPInfo();
+  const [def, ai] = await Promise.all([getDefaultIP(), getAIIP()]);
   const [
-    ipType,
+    defType,
+    aiType,
     pingGoogle,
     pingYouTube,
     pingGitHub,
@@ -255,7 +270,8 @@ async function main() {
     spotify,
     tiktok,
   ] = await Promise.all([
-    getIPType(ip.ip),
+    getIPType(def.ip),
+    getIPType(ai.ip),
     ping("https://www.google.com/generate_204"),
     ping("https://www.youtube.com/generate_204"),
     ping("https://github.com/favicon.ico"),
@@ -270,8 +286,10 @@ async function main() {
     checkTikTok(),
   ]);
 
-  const lines = [ip.line];
-  if (ipType) lines.push(ipType);
+  const lines = [def.line];
+  if (defType) lines.push(`　 默认 IP 类型：${defType}`);
+  lines.push(ai.line);
+  if (aiType) lines.push(`　 AI IP 类型：${aiType}`);
   lines.push("──────");
   lines.push(`⚡ 谷歌 ${pingGoogle} · YouTube ${pingYouTube}`);
   lines.push(`⚡ GitHub ${pingGitHub} · Netflix ${pingNetflix}`);
